@@ -1,0 +1,4 @@
+# Runtime. Wszystko czysto pythonowe - Raspberry Pi nie potrzebuje kompilatora.
+fastapi>=0.115
+uvicorn>=0.32
+pydantic>=2.9

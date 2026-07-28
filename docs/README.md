@@ -9,41 +9,68 @@ To jeszcze nie zawiera Manager Agenta / CrewAI (Krok 4) ani Vector Store
 
 ## Struktura
 
-```
+```text
 pms-backend/
   main.py                  - FastAPI app, routing, endpointy pomocnicze
   requirements.txt
-  .env.example              - skopiuj do .env i uzupełnij
+  requirements-dev.txt     - testy i lintery
+  pyproject.toml           - konfiguracja pytest/ruff/mypy (nie jest to pakiet)
+  .env.example             - skopiuj do .env i uzupełnij
   app/
-    config.py                - wczytywanie ustawień ze zmiennych środowiskowych
-    models.py                 - VaultTask, statusy, typy zadań
-    queue_manager.py          - Lock/Queue Manager na SQLite (WAL)
-    gateway.py                 - normalizacja żądań -> enqueue
+    config.py              - wczytywanie ustawień ze zmiennych środowiskowych
+    models.py              - VaultTask, statusy, typy zadań
+    db.py                  - połączenia do SQLite, bootstrap schematu
+    schema.sql             - tabele tasks i file_locks
+    queue_manager.py       - Lock/Queue Manager na SQLite (WAL)
+    gateway.py             - normalizacja żądań -> enqueue
+    deps.py                - zależności FastAPI
+    text.py                - parsowanie [[wikilinków]], dla Vault Managera
     channels/
-      obsidian.py              - POST /webhook/obsidian
-      telegram.py               - POST /webhook/telegram
+      obsidian.py          - POST /webhook/obsidian
+      telegram.py          - POST /webhook/telegram
+  tests/                   - 117 testów
 ```
+
+Decyzje implementacyjne i pułapki, na które warto uważać przy zmianach,
+opisuje `Gateway_Implementacja.md`.
 
 ## Uruchomienie lokalne
 
 ```bash
 cd pms-backend
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt    # sam runtime: requirements.txt
 cp .env.example .env   # uzupełnij TELEGRAM_ALLOWED_CHAT_ID itd.
 uvicorn main:app --reload --port 8000
 ```
 
+Dokumentacja API po uruchomieniu: <http://127.0.0.1:8000/docs>
+
+## Testy
+
+```bash
+cd pms-backend
+pytest
+ruff check . && ruff format --check .
+python -m mypy app main.py
+```
+
 ## Szybki test bez Obsidiana/Telegrama
+
+Webhook wymaga sekretu z `.env` - bez nagłówka dostaniesz 401, a przy pustym
+`OBSIDIAN_WEBHOOK_SECRET` cały kanał odpowiada 503.
 
 ```bash
 curl -X POST http://localhost:8000/webhook/obsidian \
   -H "Content-Type: application/json" \
+  -H "X-Webhook-Secret: $OBSIDIAN_WEBHOOK_SECRET" \
   -d '{"text": "Przeszukaj informacje o operatorze pochodnej"}'
-# -> {"task_id": 1, "status": "pending"}
+# -> 201 {"task_id": 1, "status": "pending"}
 
 curl http://localhost:8000/tasks/1
-curl http://localhost:8000/tasks/pending/next
+curl http://localhost:8000/tasks/pending/next   # pobiera i ustawia in_progress
+curl -X POST http://localhost:8000/tasks/1/status/done \
+  -H "Content-Type: application/json" -d '{"result": "gotowe"}'
 ```
 
 ## Podłączenie Telegrama (kiedy dojdziesz do tego kroku)

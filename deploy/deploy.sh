@@ -1,55 +1,58 @@
 #!/usr/bin/env bash
 #
-# Runs on the Raspberry Pi. Installs a wheel into the service virtualenv,
-# restarts the unit, and rolls back to the previous wheel if the new build
-# fails its health check.
+# Uruchamiane na Raspberry Pi. Rozpakowuje wydanie obok poprzednich,
+# instaluje zależności, przełącza symlink `current` i restartuje usługę.
+# Gdy nowe wydanie nie przejdzie health checku, wraca na poprzednie.
 #
-#   APP_DIR=/opt/pkm bash deploy.sh /path/to/pkm-0.1.0-py3-none-any.whl <release>
+#   APP_DIR=/opt/pms bash deploy.sh /sciezka/pms-backend.tar.gz <release>
 #
 set -euo pipefail
 
-WHEEL=${1:?usage: deploy.sh <wheel> [release]}
-RELEASE=${2:-unknown}
+TARBALL=${1:?użycie: deploy.sh <tarball> [release]}
+RELEASE=${2:-manual-$(date -u +%Y%m%dT%H%M%SZ)}
 
-APP_DIR=${APP_DIR:-/opt/pkm}
-SERVICE=${SERVICE:-pkm}
+APP_DIR=${APP_DIR:-/opt/pms}
+SERVICE=${SERVICE:-pms}
 HEALTH_URL=${HEALTH_URL:-http://127.0.0.1:8000/health}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-30}
+KEEP_RELEASES=${KEEP_RELEASES:-5}
 
 VENV="$APP_DIR/venv"
-WHEEL_STORE="$APP_DIR/wheels"
-CURRENT_LINK="$WHEEL_STORE/current.whl"
+RELEASES="$APP_DIR/releases"
+CURRENT="$APP_DIR/current"
 
 log() { printf '==> %s\n' "$*"; }
 fail() { printf '!!! %s\n' "$*" >&2; exit 1; }
 
-[ -f "$WHEEL" ] || fail "wheel not found: $WHEEL"
+[ -f "$TARBALL" ] || fail "nie ma takiego archiwum: $TARBALL"
 
-mkdir -p "$WHEEL_STORE" "$APP_DIR/data"
+mkdir -p "$RELEASES" "$APP_DIR/data"
 
-# Remember what is running now so a failed rollout can be undone.
+# Zapamiętaj, co działa teraz, żeby dało się cofnąć nieudane wdrożenie.
 PREVIOUS=""
-if [ -L "$CURRENT_LINK" ] && [ -e "$CURRENT_LINK" ]; then
-    PREVIOUS=$(readlink -f "$CURRENT_LINK")
+if [ -L "$CURRENT" ] && [ -e "$CURRENT" ]; then
+    PREVIOUS=$(readlink -f "$CURRENT")
 fi
 
-STAGED="$WHEEL_STORE/$(basename "$WHEEL")"
-if [ "$(readlink -f "$WHEEL")" != "$(readlink -f "$STAGED" 2>/dev/null || echo)" ]; then
-    cp -f "$WHEEL" "$STAGED"
-fi
+TARGET="$RELEASES/$RELEASE"
+# Ponowny deploy tego samego SHA - rozpakuj na czysto.
+rm -rf "$TARGET"
+mkdir -p "$TARGET"
+log "rozpakowuję wydanie $RELEASE"
+tar -xzf "$TARBALL" -C "$TARGET"
 
 if [ ! -x "$VENV/bin/python" ]; then
-    log "creating virtualenv at $VENV"
+    log "tworzę virtualenv w $VENV"
     python3 -m venv "$VENV"
 fi
 
-install_wheel() {
-    log "installing $(basename "$1")"
-    "$VENV/bin/pip" install --quiet --upgrade --force-reinstall "$1"
+install_deps() {
+    log "instaluję zależności wydania $(basename "$1")"
+    "$VENV/bin/pip" install --quiet --upgrade -r "$1/requirements.txt"
 }
 
 restart_service() {
-    log "restarting $SERVICE"
+    log "restartuję $SERVICE"
     sudo systemctl restart "$SERVICE"
 }
 
@@ -66,35 +69,42 @@ health_ok() {
     return 1
 }
 
-install_wheel "$STAGED"
+activate() {
+    # ln -sfn na istniejącym symlinku podmienia go w miejscu.
+    ln -sfn "$1" "$CURRENT"
+}
 
-# The unit reads this, so /health reports which commit is live.
-printf 'PKM_RELEASE=%s\n' "$RELEASE" > "$APP_DIR/release.env"
+install_deps "$TARGET"
 
+# Usługa czyta ten plik, więc /health raportuje faktycznie działający commit.
+printf 'PMS_RELEASE=%s\n' "$RELEASE" > "$APP_DIR/release.env"
+
+activate "$TARGET"
 restart_service
 
 if body=$(health_ok); then
-    log "healthy: $body"
-    ln -sfn "$STAGED" "$CURRENT_LINK"
-    # Keep the five most recent wheels for manual rollback.
-    find "$WHEEL_STORE" -maxdepth 1 -name '*.whl' -printf '%T@ %p\n' \
-        | sort -rn | tail -n +6 | cut -d' ' -f2- | xargs -r rm -f
-    log "deployed $RELEASE"
+    log "zdrowe: $body"
+    # Zostaw kilka ostatnich wydań na ręczne cofnięcie.
+    find "$RELEASES" -maxdepth 1 -mindepth 1 -type d -printf '%T@ %p\n' \
+        | sort -rn | tail -n +$((KEEP_RELEASES + 1)) | cut -d' ' -f2- | xargs -r rm -rf
+    log "wdrożono $RELEASE"
     exit 0
 fi
 
-log "health check failed after ${HEALTH_TIMEOUT}s"
+log "health check nie przeszedł w ${HEALTH_TIMEOUT}s"
 sudo systemctl status "$SERVICE" --no-pager --lines 40 || true
 
-if [ -n "$PREVIOUS" ] && [ -f "$PREVIOUS" ]; then
-    log "rolling back to $(basename "$PREVIOUS")"
-    install_wheel "$PREVIOUS"
-    printf 'PKM_RELEASE=%s\n' "rollback-$(basename "$PREVIOUS")" > "$APP_DIR/release.env"
+if [ -n "$PREVIOUS" ] && [ -d "$PREVIOUS" ]; then
+    log "cofam na $(basename "$PREVIOUS")"
+    activate "$PREVIOUS"
+    # Poprzednie wydanie mogło mieć inne zależności niż to, które padło.
+    install_deps "$PREVIOUS"
+    printf 'PMS_RELEASE=%s\n' "rollback-$(basename "$PREVIOUS")" > "$APP_DIR/release.env"
     restart_service
     if health_ok >/dev/null; then
-        fail "deploy of $RELEASE failed; rolled back to the previous build"
+        fail "wdrożenie $RELEASE padło; cofnięto na poprzednie wydanie"
     fi
-    fail "deploy of $RELEASE failed and the rollback is also unhealthy"
+    fail "wdrożenie $RELEASE padło, a cofnięcie też jest niezdrowe"
 fi
 
-fail "deploy of $RELEASE failed and there is no previous build to roll back to"
+fail "wdrożenie $RELEASE padło i nie ma na co cofnąć"

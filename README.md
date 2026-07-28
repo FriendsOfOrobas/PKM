@@ -1,77 +1,77 @@
-# PKM
+# PMS - AI-Driven PKM & Research Swarm
 
-Self-hosted personal knowledge management service. A small FastAPI application
-over SQLite, sized to run comfortably on a Raspberry Pi.
+Samodzielnie hostowany system zarządzania wiedzą: Obsidian jako interfejs,
+Raspberry Pi jako serwer 24/7, flota agentów AI robiąca research i porządek w
+notatkach.
 
-## What it does
+Źródłem prawdy są pliki `.md` w Vaulcie Obsidiana. Baza SQLite trzyma tylko
+kolejkę zadań i blokady na plikach - nie przechowuje notatek.
 
-- **Notes** — markdown content with a unique, case-insensitive title
-- **Tags** — normalised to lowercase, many-to-many, with usage counts
-- **Wikilinks** — `[[Another note]]` and `[[Another note|alias]]` are parsed out
-  of note content and turned into a link graph with backlinks. A link may point
-  at a note that does not exist yet; it resolves automatically the moment that
-  note is created.
-- **Full-text search** — SQLite FTS5 with diacritic folding, so `gesla` matches
-  `gęślą`. Note that `ł` has no Unicode decomposition and is therefore *not*
-  folded: `milosc` will not find `miłość`. User input is always matched
-  literally, so typing `*` or `NEAR` searches for those characters rather than
-  changing the shape of the query.
+## Stan prac
 
-## Requirements
+| Krok | Zakres | Stan |
+| ---- | ------ | ---- |
+| 1 | Obsidian: wtyczki, struktura folderów | do zrobienia |
+| 2 | Raspberry Pi: system, Python, Cloudflare Tunnel | do zrobienia |
+| 3 | **Communication Gateway** | **gotowe** |
+| 4 | Hierarchical Crew: Manager + agenci | następny |
+| 5 | Embeddings & Vector Store (Chroma) | do zrobienia |
+| 6 | Defragmenter i klasteryzacja | do zrobienia |
+| 7 | Automatyczne kopie zapasowe Vaulta | do zrobienia |
+| 8-10 | Sandbox, Council of Four, Build Handoff | do zrobienia |
 
-Python 3.11+. Everything else is either stdlib or a pure-Python dependency, so
-no compiler is needed on the target device.
+Pełny opis kroków: [`docs/Projekt_PMS.md`](docs/Projekt_PMS.md) §9 oraz
+[`docs/Projekt_PMS_Rozszerzenie_Sandbox_Council.md`](docs/Projekt_PMS_Rozszerzenie_Sandbox_Council.md) §6.
 
-## Running locally
+## Co już działa
+
+Communication Gateway - jeden punkt wejścia dla Obsidiana i Telegrama:
+
+- **Normalizacja** obu kanałów do wspólnego `VaultTask`
+- **Kolejka FIFO** na SQLite z niepodzielnym pobieraniem zadania, więc dwóch
+  odbiorców nigdy nie dostanie tego samego
+- **Locki na plikach** z wyłącznością wymuszaną przez bazę; status końcowy
+  zadania zwalnia jego blokady, żeby padnięty agent nie zostawił notatki
+  zablokowanej na zawsze
+- **Uwierzytelnianie obu kanałów**, z odmową obsługi przy braku konfiguracji
+  zamiast wpuszczania wszystkich
+
+## Układ repozytorium
+
+```text
+pms-backend/     Communication Gateway (Krok 3)
+docs/            architektura, roadmapa, decyzje implementacyjne
+deploy/          unit systemd, skrypt wdrożeniowy, konfiguracja Pi
+.github/         CI i pipeline wdrożeniowy
+```
+
+## Szybki start
 
 ```bash
+cd pms-backend
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pkm                       # or: uvicorn app.main:app --reload
+pip install -r requirements-dev.txt
+cp .env.example .env      # uzupełnij sekrety kanałów
+pytest                    # 117 testów
+uvicorn main:app --reload --port 8000
 ```
 
-Interactive API docs are then at <http://127.0.0.1:8000/docs>.
+Dokumentacja API: <http://127.0.0.1:8000/docs>
 
-### Configuration
+## Dokumentacja
 
-All configuration is environment variables:
+- [`docs/Projekt_PMS.md`](docs/Projekt_PMS.md) - architektura całego systemu
+- [`docs/Projekt_PMS_Rozszerzenie_Sandbox_Council.md`](docs/Projekt_PMS_Rozszerzenie_Sandbox_Council.md) - Sandbox i Council of Four
+- [`docs/README.md`](docs/README.md) - Krok 3: uruchomienie i podłączenie kanałów
+- [`docs/Gateway_Implementacja.md`](docs/Gateway_Implementacja.md) - decyzje i pułapki w kodzie gateway'a
+- [`deploy/README.md`](deploy/README.md) - wdrożenie na Raspberry Pi
 
-| Variable      | Default        | Meaning                                   |
-| ------------- | -------------- | ----------------------------------------- |
-| `PKM_DB_PATH` | `data/pkm.db`  | SQLite file; `:memory:` for a scratch DB  |
-| `PKM_HOST`    | `127.0.0.1`    | Bind address                              |
-| `PKM_PORT`    | `8000`         | Bind port                                 |
-| `PKM_RELEASE` | `dev`          | Reported by `/health`; set to the git SHA |
+## Zanim to wyjdzie poza localhost
 
-## API
+Gateway ma uwierzytelnianie kanałów, ale **nie ma autoryzacji użytkowników** -
+kto zna sekret, ten może kolejkować zadania. To wystarcza dla jednoosobowego
+systemu za Cloudflare Tunnel i jest świadomym wyborem, nie przeoczeniem.
 
-| Method   | Path                 | Purpose                                  |
-| -------- | -------------------- | ---------------------------------------- |
-| `GET`    | `/health`            | Liveness + release + note count          |
-| `POST`   | `/notes`             | Create a note                            |
-| `GET`    | `/notes`             | List notes, `?tag=`, `?limit=`, `?offset=` |
-| `GET`    | `/notes/{id}`        | Fetch one note                           |
-| `PATCH`  | `/notes/{id}`        | Partial update                           |
-| `DELETE` | `/notes/{id}`        | Delete                                   |
-| `GET`    | `/notes/{id}/links`  | Outgoing links and backlinks             |
-| `GET`    | `/search?q=`         | Full-text search                         |
-| `GET`    | `/tags`              | Tags in use, with counts                 |
-
-## Tests
-
-```bash
-pytest                      # or: pytest --cov=app
-ruff check . && ruff format --check .
-mypy app
-```
-
-## Deploying to a Raspberry Pi
-
-CI builds a wheel and ships it over SSH to the Pi, where it is installed into a
-virtualenv and served by systemd. See [`deploy/README.md`](deploy/README.md)
-for the one-time Pi setup and the repository secrets the workflow needs.
-
-## Documentation
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — how the pieces fit together
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — what is built, what is next, open questions
+Unit systemd binduje na loopback i zakłada tunel przed spodem. Wystawienie
+portu na LAN bez dodatkowej warstwy uwierzytelnienia daje każdemu w sieci
+prawo zapisu do kolejki.

@@ -1,0 +1,44 @@
+[Unit]
+Description=PMS Communication Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=pms
+Group=pms
+
+# Symlink na aktualne wydanie; deploy.sh przestawia go atomowo, więc
+# restart zawsze podnosi spójny katalog.
+WorkingDirectory=/opt/pms/current
+
+# Ustawienia operatora, potem stempel wydania pisany przez deploy.sh.
+# Wiodący "-" sprawia, że plik wydania jest opcjonalny przy pierwszym starcie.
+EnvironmentFile=/opt/pms/pms.env
+EnvironmentFile=-/opt/pms/release.env
+
+ExecStart=/opt/pms/venv/bin/python /opt/pms/current/main.py
+
+Restart=on-failure
+RestartSec=2
+
+# Utwardzenie. Usługa pisze tylko do własnej bazy i do Vaulta.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+# Baza kolejki. Dopisz tu ścieżkę Vaulta, gdy agenci zaczną pisać notatki
+# (Krok 4), np. ReadWritePaths=/opt/pms/data /srv/vault
+ReadWritePaths=/opt/pms/data
+
+[Install]
+WantedBy=multi-user.target

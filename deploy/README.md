@@ -1,130 +1,158 @@
-# Deploying to a Raspberry Pi
+# Wdrożenie na Raspberry Pi
 
-CI builds a wheel, ships it to the Pi over SSH, installs it into a virtualenv
-and restarts a systemd unit. If the new build fails its health check the
-script reinstalls the previous wheel, so a bad deploy leaves the Pi serving the
-last good build rather than nothing.
+CI buduje tarball katalogu `pms-backend/`, wysyła go na Pi przez SSH,
+rozpakowuje jako nowe wydanie, instaluje zależności do współdzielonego
+virtualenva i restartuje usługę systemd. Jeśli nowe wydanie nie przejdzie
+health checku, skrypt przestawia symlink z powrotem - Pi dalej serwuje
+ostatnią działającą wersję, zamiast nic.
 
-Everything is pure Python, so no compiler is needed on the Pi and the same
-wheel works on armhf and arm64.
+Wszystko jest czysto pythonowe, więc Pi nie potrzebuje kompilatora.
 
-## One-time setup on the Pi
+## Układ katalogów na Pi
 
-### 1. Service account and directories
+```text
+/opt/pms/
+  releases/<sha>/    kolejne wydania (trzymane ostatnie 5)
+  current -> releases/<sha>
+  venv/              współdzielony virtualenv
+  data/pms.db        kolejka i locki
+  pms.env            konfiguracja operatora
+  release.env        stempel wydania, pisany przy każdym deployu
+```
+
+## Jednorazowa konfiguracja Pi
+
+### 1. Konto usługi i katalogi
 
 ```bash
-sudo useradd --system --home /opt/pkm --shell /usr/sbin/nologin pkm
-sudo mkdir -p /opt/pkm/data
+sudo useradd --system --home /opt/pms --shell /usr/sbin/nologin pms
+sudo mkdir -p /opt/pms/data
 sudo apt install -y python3-venv curl
 ```
 
-Pick a deploy user (the account CI logs in as). It needs to own `/opt/pkm` so
-it can write the virtualenv and the release stamp:
+Wybierz użytkownika deployowego (na to konto loguje się CI). Musi być
+właścicielem `/opt/pms`, żeby móc zapisać virtualenv i wydania:
 
 ```bash
-sudo chown -R "$USER:$USER" /opt/pkm
-sudo chown -R pkm:pkm /opt/pkm/data
+sudo chown -R "$USER:$USER" /opt/pms
+sudo chown -R pms:pms /opt/pms/data
 ```
 
-### 2. Configuration
+### 2. Konfiguracja
 
 ```bash
-cp deploy/pkm.env.example /opt/pkm/pkm.env
-$EDITOR /opt/pkm/pkm.env
+sudo cp deploy/pms.env.example /opt/pms/pms.env
+sudo $EDITOR /opt/pms/pms.env      # sekrety kanałów, ścieżka Vaulta
+sudo chown pms:pms /opt/pms/pms.env
+sudo chmod 640 /opt/pms/pms.env    # są tu sekrety
 ```
 
-### 3. systemd unit
+### 3. Unit systemd
 
 ```bash
-sudo cp deploy/pkm.service /etc/systemd/system/pkm.service
+sudo cp deploy/pms.service /etc/systemd/system/pms.service
 sudo systemctl daemon-reload
-sudo systemctl enable pkm
+sudo systemctl enable pms
 ```
 
-The service will not start until the first deploy has created the virtualenv.
+Usługa nie wstanie, dopóki pierwszy deploy nie utworzy `current` i venva.
 
-### 4. Let the deploy user restart the service
+### 4. Pozwolenie na restart dla użytkownika deployowego
 
-`deploy.sh` calls `sudo systemctl restart pkm`, so grant exactly that:
+`deploy.sh` woła `sudo systemctl restart pms`, więc nadaj dokładnie tyle:
 
 ```bash
-echo "$USER ALL=(root) NOPASSWD: /bin/systemctl restart pkm, /bin/systemctl status pkm" \
-  | sudo tee /etc/sudoers.d/pkm-deploy
-sudo chmod 440 /etc/sudoers.d/pkm-deploy
+echo "$USER ALL=(root) NOPASSWD: /bin/systemctl restart pms, /bin/systemctl status pms" \
+  | sudo tee /etc/sudoers.d/pms-deploy
+sudo chmod 440 /etc/sudoers.d/pms-deploy
 ```
 
-Check the path first — on some images systemctl is `/usr/bin/systemctl`.
+Sprawdź najpierw ścieżkę - na części obrazów to `/usr/bin/systemctl`.
 
-### 5. SSH key for CI
+### 5. Klucz SSH dla CI
 
-On your workstation:
+Na swojej maszynie:
 
 ```bash
-ssh-keygen -t ed25519 -f pkm-deploy -C "github-actions"
-ssh-copy-id -i pkm-deploy.pub <deploy-user>@<pi-host>
-ssh-keyscan -p 22 <pi-host>          # value for RPI_KNOWN_HOSTS
+ssh-keygen -t ed25519 -f pms-deploy -C "github-actions"
+ssh-copy-id -i pms-deploy.pub <uzytkownik-deploya>@<host-pi>
+ssh-keyscan -p 22 <host-pi>          # wartość do RPI_KNOWN_HOSTS
 ```
 
-Keep `pkm-deploy` (the private key) for the repository secret and delete your
-local copy afterwards.
+## Sekrety i zmienne repozytorium
 
-## Repository secrets and variables
-
-| Secret            | Example                    | Notes                                     |
-| ----------------- | -------------------------- | ----------------------------------------- |
-| `RPI_HOST`        | `pi.example.net`           | Hostname or IP reachable from GitHub      |
-| `RPI_USER`        | `deploy`                   | The deploy user, not `pkm`                |
-| `RPI_SSH_KEY`     | `-----BEGIN OPENSSH...`    | Full private key, including trailing newline |
-| `RPI_KNOWN_HOSTS` | `pi.example.net ssh-ed25519 AAAA...` | Output of `ssh-keyscan`; the workflow refuses to run without it |
-| `RPI_PORT`        | `22`                       | Optional, defaults to 22                  |
-
-| Variable       | Default    | Notes                                  |
-| -------------- | ---------- | -------------------------------------- |
-| `RPI_APP_DIR`  | `/opt/pkm` | Must match the paths in `pkm.service`  |
-
-GitHub's hosted runners need to reach the Pi. If it sits behind NAT with no
-port forward, either expose it through a tunnel or switch to a self-hosted
-runner on the Pi itself.
-
-## Deploying
-
-Pushes to `main` run CI and then deploy. `workflow_dispatch` deploys on demand.
-The `production` environment is a natural place to add required reviewers.
-
-## Deploying by hand
+Najszybciej przez `gh` z katalogu repo:
 
 ```bash
-python -m build --wheel
-scp dist/*.whl deploy/deploy.sh <deploy-user>@<pi-host>:~/pkm-deploy/
-ssh <deploy-user>@<pi-host> \
-  "APP_DIR=/opt/pkm bash ~/pkm-deploy/deploy.sh ~/pkm-deploy/pkm-0.1.0-py3-none-any.whl manual"
+gh secret set RPI_SSH_KEY     < pms-deploy
+gh secret set RPI_KNOWN_HOSTS --body "$(ssh-keyscan -p 22 <host-pi> 2>/dev/null)"
+gh secret set RPI_HOST        --body "<host-pi>"
+gh secret set RPI_USER        --body "<uzytkownik-deploya>"
+gh variable set RPI_APP_DIR   --body "/opt/pms"
 ```
 
-## Verifying and troubleshooting
+Klucz prywatny idzie przez `<`, a nie `--body`, żeby nie trafił do historii
+powłoki.
+
+| Sekret            | Uwagi                                                   |
+| ----------------- | ------------------------------------------------------- |
+| `RPI_HOST`        | Host osiągalny z runnerów GitHuba                       |
+| `RPI_USER`        | Użytkownik deployowy, nie `pms`                         |
+| `RPI_SSH_KEY`     | Cały klucz prywatny, ze znakiem nowej linii na końcu    |
+| `RPI_KNOWN_HOSTS` | Wynik `ssh-keyscan`; bez tego workflow się nie uruchomi |
+| `RPI_PORT`        | Opcjonalny, domyślnie 22                                |
+
+Runnery GitHuba muszą dosięgnąć Pi. Jeśli Pi siedzi za NAT-em bez
+przekierowania portu, wystaw je tunelem albo przełącz się na self-hosted
+runnera na samym Pi.
+
+## Deploy
+
+Push na `main` odpala CI, a po nim deploy. `workflow_dispatch` wdraża na
+żądanie. Środowisko `production` to naturalne miejsce na wymóg zatwierdzenia.
+
+**Sekrety ustaw zanim utworzysz gałąź `main`** - inaczej pierwszy deploy
+wystartuje bez nich i przewróci się na kroku SSH.
+
+## Ręczne wdrożenie
 
 ```bash
-curl -s http://127.0.0.1:8000/health      # {"status":"ok","release":"<sha>","notes":0}
-sudo systemctl status pkm
-journalctl -u pkm -n 100 --no-pager
+tar --exclude='.venv' --exclude='__pycache__' --exclude='data' \
+    -czf pms-backend.tar.gz -C pms-backend .
+scp pms-backend.tar.gz deploy/deploy.sh <uzytkownik>@<host-pi>:~/pms-deploy/
+ssh <uzytkownik>@<host-pi> \
+  "APP_DIR=/opt/pms bash ~/pms-deploy/deploy.sh ~/pms-deploy/pms-backend.tar.gz reczne"
 ```
 
-`release` in the health response is the commit that is actually running, which
-is the quickest way to confirm a deploy landed.
-
-The five most recent wheels are kept in `/opt/pkm/wheels`. To go back further
-than the automatic rollback:
+## Weryfikacja i diagnostyka
 
 ```bash
-APP_DIR=/opt/pkm bash ~/pkm-deploy/deploy.sh /opt/pkm/wheels/<older>.whl manual-rollback
+curl -s http://127.0.0.1:8000/health   # {"status":"ok","release":"<sha>",...}
+sudo systemctl status pms
+journalctl -u pms -n 100 --no-pager
 ```
 
-## Backups
+`release` w odpowiedzi `/health` to commit, który faktycznie działa - to
+najszybszy sposób potwierdzenia, że deploy wszedł.
 
-The database is a single SQLite file. Back it up without stopping the service:
+Cofnięcie na starsze wydanie niż to, które wybiera automat:
 
 ```bash
-sudo -u pkm sqlite3 /opt/pkm/data/pkm.db ".backup '/opt/pkm/data/backup.db'"
+ls /opt/pms/releases
+sudo ln -sfn /opt/pms/releases/<starszy-sha> /opt/pms/current
+sudo systemctl restart pms
 ```
 
-Copying the file directly is not safe while the service is running, because
-WAL mode keeps recent writes in `pkm.db-wal`.
+## Kopie zapasowe
+
+Kolejka to pojedynczy plik SQLite. Kopiuj bez zatrzymywania usługi:
+
+```bash
+sudo -u pms sqlite3 /opt/pms/data/pms.db ".backup '/opt/pms/data/backup.db'"
+```
+
+Zwykłe skopiowanie pliku przy działającej usłudze nie jest bezpieczne, bo w
+trybie WAL świeże zapisy siedzą w `pms.db-wal`.
+
+Sam Vault jest wersjonowany Gitem (Krok 7 roadmapy), więc notatki mają
+osobną, ważniejszą kopię zapasową niż ta baza.

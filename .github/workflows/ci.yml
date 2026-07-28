@@ -4,7 +4,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
-  # Lets the deploy workflow gate on the exact same checks.
+  # Pozwala workflow deployu odpalić dokładnie te same kontrole.
   workflow_call:
 
 permissions:
@@ -13,6 +13,10 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: pms-backend
 
 jobs:
   test:
@@ -28,10 +32,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: pms-backend/requirements-dev.txt
 
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -r requirements-dev.txt
 
       - name: Lint
         run: ruff check .
@@ -40,14 +44,15 @@ jobs:
         run: ruff format --check .
 
       - name: Type-check
-        run: python -m mypy app
+        run: python -m mypy app main.py
 
       - name: Test
-        run: pytest --cov=app --cov-report=term-missing
+        run: pytest --cov=app --cov=main --cov-report=term-missing
 
   package:
-    # The wheel is what actually ships, so prove it builds and runs from a
-    # clean install rather than from the source tree.
+    # To, co faktycznie jedzie na Pi, to tarball katalogu pms-backend.
+    # Sprawdzamy, że po rozpakowaniu i instalacji z requirements.txt gateway
+    # wstaje - w czystym środowisku, nie w drzewie źródeł.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,24 +61,28 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Build wheel
+      - name: Build release tarball
         run: |
-          pip install build
-          python -m build --wheel
+          tar --exclude='./.venv' --exclude='__pycache__' --exclude='.pytest_cache' \
+              --exclude='.mypy_cache' --exclude='.ruff_cache' --exclude='./data' \
+              -czf "$RUNNER_TEMP/pms-backend.tar.gz" .
 
-      - name: Smoke-test the installed wheel
+      - name: Smoke-test the tarball
         run: |
-          python -m venv /tmp/smoke
-          /tmp/smoke/bin/pip install --quiet dist/*.whl
-          PKM_DB_PATH=/tmp/smoke.db /tmp/smoke/bin/pkm &
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf "$RUNNER_TEMP/pms-backend.tar.gz" -C "$RUNNER_TEMP/smoke"
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install --quiet -r "$RUNNER_TEMP/smoke/requirements.txt"
+          cd "$RUNNER_TEMP/smoke"
+          PMS_DB_PATH="$RUNNER_TEMP/smoke.db" "$RUNNER_TEMP/smoke-venv/bin/python" main.py &
           for _ in $(seq 1 30); do
             sleep 1
-            curl -fsS http://127.0.0.1:8000/health && break
+            curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && break
           done
           curl -fsS http://127.0.0.1:8000/health | grep -q '"status":"ok"'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheel
-          path: dist/*.whl
+          name: pms-backend
+          path: ${{ runner.temp }}/pms-backend.tar.gz
           if-no-files-found: error

@@ -1,4 +1,9 @@
-"""SQLite connection handling and schema bootstrapping."""
+"""Połączenia do SQLite i bootstrap schematu.
+
+WAL jest tu istotny nie dla wydajności, tylko dlatego, że gateway czyta
+kolejkę (HTTP) w tym samym czasie, gdy agent ją zapisuje - w trybie
+domyślnym czytelnik blokowałby pisarza.
+"""
 
 from __future__ import annotations
 
@@ -9,28 +14,29 @@ from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
-# Shared-cache URI so that every ":memory:" connection sees the same database.
-_MEMORY_URI = "file:pkm_memory?mode=memory&cache=shared"
+# Wspólny cache, żeby każde połączenie ":memory:" widziało tę samą bazę.
+_MEMORY_URI = "file:pms_memory?mode=memory&cache=shared"
 
 
 def _configure(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # Agent i gateway piszą do tej samej bazy; poczekaj zamiast wywalić się
+    # od razu na "database is locked".
     conn.execute("PRAGMA busy_timeout = 5000")
 
 
 class Database:
-    """Owns the database file and hands out short-lived connections.
+    """Właściciel pliku bazy, wydający krótko żyjące połączenia.
 
-    SQLite connections are cheap, and a per-request connection keeps us clear
-    of cross-thread reuse when FastAPI runs sync endpoints in its threadpool.
+    Połączenie na żądanie omija problem współdzielenia jednego połączenia
+    między wątkami puli FastAPI.
     """
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self._is_memory = str(path) == ":memory:"
-        # An in-memory database lives only as long as a connection to it does,
-        # so hold one open for the lifetime of the Database.
+        # Baza w pamięci znika wraz z ostatnim połączeniem, więc trzymamy jedno.
         self._keepalive: sqlite3.Connection | None = None
 
     def _open(self) -> sqlite3.Connection:
@@ -43,13 +49,13 @@ class Database:
         return conn
 
     def setup(self) -> None:
-        """Create the schema and enable WAL. Safe to call repeatedly."""
+        """Zakłada schemat i włącza WAL. Można wołać wielokrotnie."""
         if self._is_memory and self._keepalive is None:
             self._keepalive = self._open()
 
         with self.connect() as conn:
             if not self._is_memory:
-                # WAL is persistent and unsupported for in-memory databases.
+                # WAL jest trwały i nieobsługiwany dla baz w pamięci.
                 conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
 
@@ -60,7 +66,7 @@ class Database:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        """Yield a connection, committing on success and rolling back on error."""
+        """Połączenie zatwierdzane po sukcesie, wycofywane po wyjątku."""
         conn = self._open()
         try:
             yield conn
