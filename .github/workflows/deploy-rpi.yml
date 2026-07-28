@@ -1,0 +1,84 @@
+name: Deploy to Raspberry Pi
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never let two deploys race for the same Pi.
+concurrency:
+  group: deploy-rpi
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: ci
+    runs-on: ubuntu-latest
+    # Attach required reviewers or a branch rule to this environment in the
+    # repository settings if deploys should be gated.
+    environment: production
+    env:
+      RPI_HOST: ${{ secrets.RPI_HOST }}
+      RPI_USER: ${{ secrets.RPI_USER }}
+      RPI_PORT: ${{ secrets.RPI_PORT || '22' }}
+      # Where the app lives on the Pi; must match deploy/pkm.service.
+      APP_DIR: ${{ vars.RPI_APP_DIR || '/opt/pkm' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build wheel
+        run: |
+          pip install build
+          python -m build --wheel
+
+      - name: Configure SSH
+        env:
+          SSH_KEY: ${{ secrets.RPI_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RPI_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$KNOWN_HOSTS" ]; then
+            echo "RPI_KNOWN_HOSTS is empty. Set it so the host key is verified;" >&2
+            echo "generate it on the Pi with: ssh-keyscan -p <port> <host>" >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Ship the wheel
+        run: |
+          set -euo pipefail
+          WHEEL=$(ls dist/*.whl)
+          echo "WHEEL_NAME=$(basename "$WHEEL")" >> "$GITHUB_ENV"
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -p $RPI_PORT -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS "$RPI_USER@$RPI_HOST" 'mkdir -p ~/pkm-deploy'
+          scp -i "$HOME/.ssh/id_deploy" -P "$RPI_PORT" -o StrictHostKeyChecking=yes \
+            "$WHEEL" deploy/deploy.sh "$RPI_USER@$RPI_HOST:~/pkm-deploy/"
+
+      - name: Install and restart
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -p $RPI_PORT -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          # deploy.sh health-checks the service and rolls back on failure, so a
+          # non-zero exit here means the Pi is still serving the previous build.
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS "$RPI_USER@$RPI_HOST" \
+            "APP_DIR='$APP_DIR' bash ~/pkm-deploy/deploy.sh ~/pkm-deploy/'$WHEEL_NAME' '${{ github.sha }}'"
+
+      - name: Clean up the key
+        if: always()
+        run: rm -f ~/.ssh/id_deploy
